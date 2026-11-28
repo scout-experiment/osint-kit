@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+ROOT="$(dirname "$(dirname "$SELF")")"
+VENV="$ROOT/.venv"
+OUT="$ROOT/out"
+
+usage() {
+  cat <<EOF
+usage: osint-kit <command> [arg]
+
+  user <handle>    sherlock + maigret
+  scan <target>    user-scanner (-u handle, -e email, cross-scan)
+  bb <handle|@email>  blackbird (WhatsMyName, 600+ sites)
+  email <addr>     holehe
+  domain <domain>  theHarvester (keyless sources)
+  recon <domain>   bbot subdomain-enum (180s cap)
+  phone <number>   phoneinfoga
+  doctor           venv path + tool versions
+  help             this text
+
+logs: $OUT/<UTC-timestamp>_<command>/<tool>.log
+EOF
+}
+
+die_usage() { usage >&2; exit 2; }
+
+need_venv() {
+  [ -x "$VENV/bin/python" ] || { echo "venv missing: run $ROOT/install.sh" >&2; exit 1; }
+}
+
+newdir() {
+  DIR="$OUT/$(date -u +%Y%m%dT%H%M%SZ)_$1"
+  mkdir -p "$DIR"
+}
+
+run() {
+  local log="$1"; shift
+  set +e
+  "$@" 2>&1 | tee "$log"
+  local rc=${PIPESTATUS[0]}
+  set -e
+  return "$rc"
+}
+
+cmd_user() {
+  local handle="${1:-}"
+  [ -n "$handle" ] || die_usage
+  need_venv
+  newdir user
+  run "$DIR/sherlock.log" "$VENV/bin/sherlock" --timeout 10 --print-found "$handle" || true
+  ( cd "$DIR" && "$VENV/bin/maigret" "$handle" --no-progressbar --timeout 10 --top-sites 50 ) 2>&1 \
+    | tee "$DIR/maigret.log" || true
+  local s m
+  s=$(grep -oE 'Search completed with [0-9]+ results' "$DIR/sherlock.log" | grep -oE '[0-9]+' || true)
+  m=$(grep -oE 'returned [0-9]+ account' "$DIR/maigret.log" | grep -oE '[0-9]+' | awk '{t+=$1} END{print t+0}')
+  echo "logs: $DIR | sherlock hits: ${s:-0} | maigret hits: ${m:-0}"
+}
+
+cmd_scan() {
+  local target="${1:-}"
+  [ -n "$target" ] || die_usage
+  need_venv
+  newdir scan
+  local flag="-u"
+  case "$target" in *@*) flag="-e" ;; esac
+  run "$DIR/scan.log" "$VENV/bin/user-scanner" "$flag" "$target" -t 10 -C 30 --cross-scan \
+    -f json -o "$DIR/scan.json" || true
+  local hits confirmed
+  hits=$(grep -oE 'Total hits: [0-9]+' "$DIR/scan.log" | grep -oE '[0-9]+' | tail -1 || true)
+  confirmed=$(sed -E 's/\x1b\[[0-9;]*m//g' "$DIR/scan.log" | grep -oE '^ *confirmed +[0-9]+' \
+    | grep -oE '[0-9]+' | awk '{t+=$1} END{print t+0}')
+  echo "logs: $DIR | hits: ${hits:-0} | confirmed: ${confirmed:-0}"
+}
+
+cmd_email() {
+  local addr="${1:-}"
+  [ -n "$addr" ] || die_usage
+  need_venv
+  newdir email
+  run "$DIR/holehe.log" "$VENV/bin/holehe" "$addr" --no-color || true
+  local h
+  h=$(grep -cE '^\[\+\] [^ ]+$' "$DIR/holehe.log" || true)
+  echo "logs: $DIR | holehe hits: ${h:-0}"
+}
+
+cmd_domain() {
+  local domain="${1:-}"
+  [ -n "$domain" ] || die_usage
+  need_venv
+  newdir domain
+  run "$DIR/theHarvester.log" "$VENV/bin/theHarvester" -d "$domain" \
+    -b "crtsh,certspotter,hackertarget,subdomaincenter,rapiddns,urlscan" || true
+  local hosts emails
+  hosts=$(grep -oE 'Hosts found: [0-9]+' "$DIR/theHarvester.log" | tail -1 | grep -oE '[0-9]+' || true)
+  emails=$(grep -oE 'Emails found: [0-9]+' "$DIR/theHarvester.log" | tail -1 | grep -oE '[0-9]+' || true)
+  echo "logs: $DIR | hosts: ${hosts:-0} | emails: ${emails:-0}"
+}
+
+cmd_recon() {
+  local domain="${1:-}"
+  [ -n "$domain" ] || die_usage
+  need_venv
+  newdir recon
+  # ponytail: fixed 180s cap, -n . keeps bbot artifacts flat inside $DIR
+  run "$DIR/bbot.log" timeout -k 10 180 "$VENV/bin/bbot" -t "$domain" -p subdomain-enum \
+    -y --no-color -n . -o "$DIR" -c home="$ROOT/.bbot" || true
+  local n
+  n=$(grep -oE 'Saved [0-9]+ subdomains' "$DIR/bbot.log" | grep -oE '[0-9]+' | tail -1 || true)
+  if [ -z "$n" ]; then
+    n=$(wc -l <"$DIR/subdomains.txt" 2>/dev/null || echo 0)
+  fi
+  echo "logs: $DIR | subdomains: ${n:-0}"
+}
+
+cmd_phone() {
+  local num="${1:-}"
+  [ -n "$num" ] || die_usage
+  [ -x "$ROOT/bin/phoneinfoga" ] || { echo "phoneinfoga missing: run $ROOT/install.sh" >&2; exit 1; }
+  newdir phone
+  run "$DIR/phoneinfoga.log" timeout -k 10 180 "$ROOT/bin/phoneinfoga" scan -n "$num" || true
+  local ok e164
+  ok=$(grep -oE '[0-9]+ scanner\(s\) succeeded' "$DIR/phoneinfoga.log" | grep -oE '[0-9]+' | tail -1 || true)
+  e164=$(grep -m1 -oE 'E164: \+[0-9]+' "$DIR/phoneinfoga.log" | grep -oE '\+[0-9]+' || true)
+  echo "logs: $DIR | scanners ok: ${ok:-0} | e164: ${e164:-unknown}"
+}
+
+cmd_bb() {
+  local target="${1:-}"
+  [ -n "$target" ] || die_usage
+  need_venv
+  [ -d "$ROOT/vendor/blackbird" ] || { echo "blackbird missing: run $ROOT/install.sh" >&2; exit 1; }
+  newdir bb
+  local flag="-u"
+  case "$target" in *@*) flag="-e" ;; esac
+  # blackbird reads data/, assets/ and logs/ relative to cwd and has no output
+  # dir flag; its results/ dir is hardcoded next to its source. Run in $DIR and
+  # move the generated result folder in afterwards.
+  ln -sfn "$ROOT/vendor/blackbird/data" "$DIR/data"
+  ln -sfn "$ROOT/vendor/blackbird/assets" "$DIR/assets"
+  ( cd "$DIR" && timeout -k 10 600 "$VENV/bin/python" "$ROOT/vendor/blackbird/blackbird.py" \
+      "$flag" "$target" --json --no-nsfw ) 2>&1 | tee "$DIR/blackbird.log" || true
+  local res="$ROOT/vendor/blackbird/results"
+  if [ -d "$res" ]; then
+    find "$res" -mindepth 1 -maxdepth 1 -newer "$DIR" -exec mv {} "$DIR"/ \; 2>/dev/null || true
+  fi
+  local n
+  n=$(grep -cE '✔️  \[' "$DIR/blackbird.log" || true)
+  echo "logs: $DIR | found: ${n:-0}"
+}
+
+cmd_doctor() {
+  need_venv
+  newdir doctor
+  {
+    echo "venv: $VENV"
+    for tool in sherlock maigret holehe theHarvester user-scanner bbot phoneinfoga; do
+      local bin="$VENV/bin/$tool" ver
+      if [ "$tool" = phoneinfoga ]; then bin="$ROOT/bin/phoneinfoga"; fi
+      if [ ! -x "$bin" ]; then
+        echo "$tool: MISSING"
+        continue
+      fi
+      case "$tool" in
+        holehe)       ver=$("$bin" --help 2>&1 | grep -m1 -oE 'holehe v[0-9.]+' || true) ;;
+        theHarvester) ver=$("$bin" --version 2>&1 | grep -m1 -oE 'theHarvester [0-9.]+' || true) ;;
+        bbot)         ver=$("$bin" --version 2>&1 | grep -m1 -xE '[0-9]+\.[0-9]+\.[0-9]+' || true) ;;
+        phoneinfoga)  ver=$("$bin" version 2>&1 | grep -m1 -oE 'PhoneInfoga [0-9.]+' || true) ;;
+        *)            ver=$("$bin" --version 2>&1 | head -1 || true) ;;
+      esac
+      echo "$tool: ok | ${ver:-no version output}"
+    done
+    if [ -f "$ROOT/vendor/blackbird.commit" ]; then
+      echo "blackbird: ok | $(cat "$ROOT/vendor/blackbird.commit")"
+    else
+      echo "blackbird: MISSING"
+    fi
+  } | tee "$DIR/doctor.log"
+  echo "logs: $DIR"
+}
+
+case "${1:-}" in
+  user)   shift; cmd_user "${1:-}" ;;
+  scan)   shift; cmd_scan "${1:-}" ;;
+  bb)     shift; cmd_bb "${1:-}" ;;
+  email)  shift; cmd_email "${1:-}" ;;
+  domain) shift; cmd_domain "${1:-}" ;;
+  recon)  shift; cmd_recon "${1:-}" ;;
+  phone)  shift; cmd_phone "${1:-}" ;;
+  doctor) cmd_doctor ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

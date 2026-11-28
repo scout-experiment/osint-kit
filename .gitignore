@@ -1,0 +1,7 @@
+.venv/
+out/
+vendor/
+bin/phoneinfoga
+.bbot/
+.DS_Store
+*.log

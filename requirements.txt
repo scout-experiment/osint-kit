@@ -1,0 +1,6 @@
+sherlock-project==0.16.2
+maigret==0.6.7
+holehe==1.61
+git+https://github.com/laramies/theHarvester.git@dcd906d3270ef9125753053c91177785b6c065a2
+user-scanner==1.5.2.6
+bbot==3.1.0
